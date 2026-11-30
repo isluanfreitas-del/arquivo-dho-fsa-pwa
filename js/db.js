@@ -3,6 +3,7 @@ import {
   compareRegistrations,
   drawerContains,
   normalizeRegistration,
+  parseRegistrationBatch,
   validateDrawerRange
 } from './ranges.js';
 import { applyQuickToggle, normalizeEmployeeMark } from './domain.js';
@@ -921,6 +922,180 @@ export class ArchiveRepository {
       observation: observation?.trim() || existing.observation
     });
     await this.refreshAuditStats(auditId, now);
+  }
+
+  async withdrawBatchInAudit(auditId, rawInput, withdrawnBy, observation, auditor) {
+    const parsed = parseRegistrationBatch(rawInput);
+    if (!parsed.valid.length) throw new Error('Nenhuma matrícula válida encontrada.');
+    const session = await this.getAuditSession(auditId);
+    if (!session) throw new Error('Auditoria não encontrada.');
+    if (session.status === 'ENCERRADA') throw new Error('A auditoria já foi encerrada.');
+
+    const [allEmps, existingItems, checkouts] = await Promise.all([
+      this.getAll('employees'),
+      this.getAuditItems(auditId),
+      this.getOpenCheckoutsMap()
+    ]);
+    const byReg = new Map(allEmps.map((e) => [e.registration, e]));
+    const itemByReg = new Map(existingItems.map((i) => [i.registration, i]));
+    const now = Date.now();
+    const who = withdrawnBy?.trim() || auditor;
+    const cleanObs = observation?.trim() || null;
+    const note = `Retirada em lote na auditoria ${session.title}${cleanObs ? ` — ${cleanObs}` : ''}`;
+
+    let processedCount = 0;
+    let notFoundCount = 0;
+    const db = await this.db();
+    const tx = db.transaction(['open_checkouts', 'movements', 'audit_events', 'audit_items', 'consultation_history'], 'readwrite');
+    const coStore = tx.objectStore('open_checkouts');
+    const movStore = tx.objectStore('movements');
+    const audEvStore = tx.objectStore('audit_events');
+    const itemStore = tx.objectStore('audit_items');
+    const histStore = tx.objectStore('consultation_history');
+
+    parsed.valid.forEach((reg, idx) => {
+      const emp = byReg.get(reg);
+      if (!emp) {
+        notFoundCount++;
+        return;
+      }
+      const ts = now + idx;
+      if (!checkouts.has(reg)) {
+        coStore.put({ registration: reg, withdrawnAt: ts, withdrawnBy: who, responsible: auditor, expectedReturnAt: null, observation: note });
+        movStore.add({
+          occurredAt: ts, registration: reg, employeeNameSnapshot: emp.name, action: 'RETIRADA',
+          previousCabinet: emp.cabinetNumber, previousDrawer: emp.drawerNumber, newCabinet: null, newDrawer: null,
+          responsible: auditor, withdrawnBy: who, expectedReturnAt: null, observation: note
+        });
+        audEvStore.add({
+          createdAt: ts, category: 'MOVIMENTAÇÃO', registration: reg, responsible: auditor,
+          description: `Pasta retirada em lote na auditoria ${session.code} por ${who}.`
+        });
+        checkouts.set(reg, true);
+      }
+      histStore.add({ registration: reg, employeeNameSnapshot: emp.name, consultedAt: ts, source: 'Auditoria rápida' });
+      const existing = itemByReg.get(reg);
+      const item = {
+        ...(existing || {
+          auditId: Number(auditId),
+          registration: emp.registration,
+          employeeName: emp.name,
+          expectedCabinet: emp.cabinetNumber,
+          expectedDrawer: emp.drawerNumber,
+          expectedRange: emp.folderRange
+        }),
+        result: 'PASTA_RETIRADA',
+        observation: cleanObs || 'Retirada vinculada à auditoria',
+        verifiedAt: ts,
+        verifiedBy: auditor,
+        withdrawnInAudit: true,
+        returnedAt: null
+      };
+      if (existing) itemStore.put(item);
+      else itemStore.add(item);
+      processedCount++;
+    });
+
+    await txDone(tx);
+    await this.refreshAuditStats(auditId, now);
+    return {
+      processedCount,
+      duplicateCount: parsed.duplicates.length,
+      notFoundCount,
+      invalidCount: parsed.invalid.length
+    };
+  }
+
+  async verifyBatchInAudit(auditId, rawInput, result, observation, auditor) {
+    const parsed = parseRegistrationBatch(rawInput);
+    if (!parsed.valid.length) throw new Error('Nenhuma matrícula válida encontrada.');
+    const session = await this.getAuditSession(auditId);
+    if (!session) throw new Error('Auditoria não encontrada.');
+    if (session.status === 'ENCERRADA') throw new Error('A auditoria já foi encerrada.');
+
+    const [allEmps, existingItems] = await Promise.all([
+      this.getAll('employees'),
+      this.getAuditItems(auditId)
+    ]);
+    const byReg = new Map(allEmps.map((e) => [e.registration, e]));
+    const itemByReg = new Map(existingItems.map((i) => [i.registration, i]));
+    const now = Date.now();
+    const cleanObs = observation?.trim() || null;
+
+    let processedCount = 0;
+    let notFoundCount = 0;
+    const db = await this.db();
+    const tx = db.transaction(['audit_items', 'audit_findings', 'consultation_history'], 'readwrite');
+    const itemStore = tx.objectStore('audit_items');
+    const findStore = tx.objectStore('audit_findings');
+    const histStore = tx.objectStore('consultation_history');
+
+    parsed.valid.forEach((reg, idx) => {
+      const emp = byReg.get(reg);
+      if (!emp && result !== 'NÃO_CADASTRADA') {
+        notFoundCount++;
+        return;
+      }
+      const ts = now + idx;
+      if (emp) {
+        histStore.add({ registration: reg, employeeNameSnapshot: emp.name, consultedAt: ts, source: 'Auditoria rápida' });
+      }
+      const existing = itemByReg.get(reg);
+      const base = existing || (emp ? {
+        auditId: Number(auditId),
+        registration: reg,
+        employeeName: emp.name,
+        expectedCabinet: emp.cabinetNumber,
+        expectedDrawer: emp.drawerNumber,
+        expectedRange: emp.folderRange,
+        result: 'PENDENTE',
+        withdrawnInAudit: false,
+        returnedAt: null
+      } : {
+        auditId: Number(auditId),
+        registration: reg,
+        employeeName: 'NÃO CADASTRADA',
+        expectedCabinet: null,
+        expectedDrawer: null,
+        expectedRange: null,
+        result: 'PENDENTE',
+        withdrawnInAudit: false,
+        returnedAt: null
+      });
+      const effective = (!existing && result === 'CORRETA' && session.scopeType !== 'COM_RETIRADA') ? 'NÃO ESPERADA' : result;
+      const updated = { ...base, result: effective, observation: cleanObs, verifiedAt: ts, verifiedBy: auditor };
+      if (existing) itemStore.put(updated);
+      else itemStore.add(updated);
+
+      if (effective !== 'CORRETA' && base.result === 'PENDENTE') {
+        findStore.add({
+          auditId: Number(auditId),
+          registration: reg,
+          classification: 'NÃO CONFORMIDADE',
+          description: effective.replace(/_/g, ' '),
+          objectiveEvidence: cleanObs || 'Resultado registrado durante conferência física em lote.',
+          responsible: null,
+          dueDate: null,
+          correction: null,
+          rootCause: null,
+          correctiveAction: null,
+          effectiveness: null,
+          status: 'ABERTO',
+          createdAt: ts,
+          closedAt: null
+        });
+      }
+      processedCount++;
+    });
+
+    await txDone(tx);
+    await this.refreshAuditStats(auditId, now);
+    return {
+      processedCount,
+      duplicateCount: parsed.duplicates.length,
+      notFoundCount,
+      invalidCount: parsed.invalid.length
+    };
   }
 
   async verifyAuditItem(auditId, registrationRaw, result, observation, auditor) {

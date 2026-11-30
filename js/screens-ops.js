@@ -1,8 +1,15 @@
 import { getCurrentOperator, getSettings, saveSettings } from './access.js';
 import { createEncryptedBackupBytes, restoreEncryptedBackupBytes } from './backup.js';
-import { formatMarkCompact } from './domain.js';
+import {
+  extractCandidateNamesFromOcr,
+  extractMixedFromOcr,
+  extractRegistrationsFromOcr,
+  formatMarkCompact,
+  matchOcrNames
+} from './domain.js';
+import { recognizeImageOffline } from './ocr.js';
 import { exportAuditPdfBytes } from './pdf.js';
-import { drawerContains } from './ranges.js';
+import { drawerContains, parseRegistrationBatch } from './ranges.js';
 import {
   IMPORT_PATTERN_TEXT,
   attachLongPress,
@@ -416,6 +423,17 @@ export async function renderAuditRun(ctx) {
   const { container, repo, navigate, params = {} } = ctx;
   const auditId = Number(params.auditId);
   let activeFilter = 'ALL';
+  let lastBatchSummary = '';
+  let draftInput = '';
+  let pendingOcrMode = 'MIXED';
+
+  function formatBatchSummary(res, plural, singular) {
+    const parts = [res.processedCount === 1 ? `1 ${singular}` : `${res.processedCount} ${plural}`];
+    if (res.duplicateCount > 0) parts.push(res.duplicateCount === 1 ? '1 duplicada' : `${res.duplicateCount} duplicadas`);
+    if (res.notFoundCount > 0) parts.push(res.notFoundCount === 1 ? '1 não cadastrada' : `${res.notFoundCount} não cadastradas`);
+    if (res.invalidCount > 0) parts.push(res.invalidCount === 1 ? '1 inválida ignorada' : `${res.invalidCount} inválidas ignoradas`);
+    return parts.join(', ');
+  }
 
   async function render() {
     const [session, items, findings, marks] = await Promise.all([
@@ -451,13 +469,22 @@ ${session.verifiedCount} de ${session.expectedCount} verificadas (${pct}%) • $
 
       <div class="card">
         <div class="field-group">
-          <label class="field-label">Matrícula para conferir ou retirar</label>
-          <input id="audRegInput" class="input" inputmode="numeric" placeholder="Digite ou cole a matrícula" ${closed ? 'disabled' : ''} />
+          <label class="field-label" for="audRegInput">Matrículas para conferir ou retirar (uma ou várias coladas em lote)</label>
+          <textarea id="audRegInput" class="textarea" placeholder="Cole uma ou várias matrículas (uma por linha, espaço ou vírgula) ou use Texto ao Vivo / OCR..." autocomplete="off" autocorrect="off" spellcheck="false" ${closed ? 'disabled' : ''}>${esc(draftInput)}</textarea>
         </div>
         <div class="btn-row">
           <button id="audVerifyBtn" type="button" class="btn" ${closed ? 'disabled' : ''}>Conferir</button>
           <button id="audWithdrawBtn" type="button" class="btn btn-outline" ${closed ? 'disabled' : ''}>Retirar pasta</button>
+          <button id="audOcrBtn" type="button" class="btn btn-outline" style="flex:0.75" ${closed ? 'disabled' : ''}>📷 OCR</button>
         </div>
+        <input id="audOcrCamera" type="file" accept="image/*" capture="environment" class="hidden" />
+        <input id="audOcrGallery" type="file" accept="image/*" class="hidden" />
+        <div id="audOcrCard" class="hidden" style="margin-top:8px">
+          <div class="spinner"></div>
+          <div class="progress-track"><div id="audOcrBar" class="progress-fill"></div></div>
+          <div id="audOcrText" class="row-sub" style="text-align:center">Iniciando OCR offline...</div>
+        </div>
+        ${lastBatchSummary ? `<div id="audBatchResult" class="mark-badge" style="margin-top:8px">Último lote: ${esc(lastBatchSummary)}</div>` : ''}
       </div>
 
       <h3 class="section-title" style="font-size:16px;margin-top:14px">Pastas ordenadas por Armário e Gaveta</h3>
@@ -522,20 +549,32 @@ ${session.verifiedCount} de ${session.expectedCount} verificadas (${pct}%) • $
     });
 
     const regInput = container.querySelector('#audRegInput');
+    regInput.addEventListener('input', () => { draftInput = regInput.value; });
+
     container.querySelector('#audVerifyBtn').addEventListener('click', () => {
       performFeedback();
-      chooseVerificationResult(regInput.value.trim());
+      chooseVerificationResult(regInput.value.trim(), true);
     });
 
     container.querySelector('#audWithdrawBtn').addEventListener('click', () => {
       performFeedback();
-      const reg = regInput.value.trim();
-      if (!reg) { showToast('Informe a matrícula para retirar.'); return; }
+      const raw = regInput.value.trim();
+      const parsed = parseRegistrationBatch(raw);
+      if (!parsed.valid.length) { showToast('Informe ou cole ao menos uma matrícula válida.'); return; }
+      const count = parsed.valid.length;
+      const msg = [
+        count === 1
+          ? `1 matrícula válida (${parsed.valid[0]}) será retirada e ordenada por Armário e Gaveta.`
+          : `${count} matrículas válidas serão retiradas em lote e ordenadas por Armário e Gaveta para devolução.`,
+        parsed.duplicates.length ? `Duplicadas ignoradas: ${parsed.duplicates.length}` : '',
+        parsed.invalid.length ? `Textos inválidos ignorados: ${parsed.invalid.length}` : ''
+      ].filter(Boolean).join('\n');
+
       openModal({
-        title: 'Retirar pasta na auditoria',
-        message: `A matrícula ${reg} será retirada e posicionada na fila de devolução ordenada por Armário e Gaveta.`,
+        title: count === 1 ? 'Retirar pasta na auditoria' : `Retirar ${count} pastas em lote`,
+        message: msg,
         bodyHtml: `
-          <div class="field-group"><label class="field-label">Retirada por</label><input id="awWho" class="input" value="${esc(getCurrentOperator())}" /></div>
+          <div class="field-group"><label class="field-label">Retirada por (responsável pelo lote)</label><input id="awWho" class="input" value="${esc(getCurrentOperator())}" /></div>
           <div class="field-group"><label class="field-label">Observação (opcional)</label><input id="awObs" class="input" /></div>
         `,
         actions: [
@@ -544,11 +583,13 @@ ${session.verifiedCount} de ${session.expectedCount} verificadas (${pct}%) • $
             label: 'Confirmar retirada',
             onClick: async (sheet) => {
               try {
-                await repo.withdrawInAudit(auditId, reg, sheet.querySelector('#awWho').value, sheet.querySelector('#awObs').value, getCurrentOperator());
-                showToast('Pasta retirada e ordenada para devolução.');
+                const res = await repo.withdrawBatchInAudit(auditId, raw, sheet.querySelector('#awWho').value, sheet.querySelector('#awObs').value, getCurrentOperator());
+                lastBatchSummary = formatBatchSummary(res, 'pastas retiradas', 'pasta retirada');
+                draftInput = '';
+                showToast(lastBatchSummary);
                 render();
               } catch (e) {
-                showToast(e.message || 'Não foi possível retirar a pasta.');
+                showToast(e.message || 'Não foi possível retirar as pastas.');
                 return false;
               }
             }
@@ -557,11 +598,148 @@ ${session.verifiedCount} de ${session.expectedCount} verificadas (${pct}%) • $
       });
     });
 
-    function chooseVerificationResult(reg) {
-      if (!reg) { showToast('Informe a matrícula.'); return; }
+    /* OCR offline direto dentro da Auditoria */
+    const ocrCam = container.querySelector('#audOcrCamera');
+    const ocrGal = container.querySelector('#audOcrGallery');
+    const ocrCard = container.querySelector('#audOcrCard');
+    const ocrBar = container.querySelector('#audOcrBar');
+    const ocrText = container.querySelector('#audOcrText');
+
+    container.querySelector('#audOcrBtn').addEventListener('click', () => {
+      performFeedback();
+      openModal({
+        title: 'Leitor OCR offline na Auditoria',
+        message: 'Leia fotos de pastas enfileiradas para preencher a caixa em lote automaticamente:',
+        bodyHtml: `
+          <div class="field-group">
+            <label class="field-label">Modo de leitura</label>
+            <select id="audOcrMode" class="select">
+              <option value="MIXED">Automático — Pastas enfileiradas (RE + Nome)</option>
+              <option value="NUMBERS">Somente números (RE / Matrícula)</option>
+              <option value="NAMES">Somente nomes (cruzar com o banco + homônimos)</option>
+            </select>
+          </div>
+        `,
+        actions: [
+          { label: 'Cancelar', variant: 'btn-outline' },
+          {
+            label: '🖼 Galeria / Arquivos',
+            variant: 'btn-outline',
+            onClick: (sheet) => {
+              pendingOcrMode = sheet.querySelector('#audOcrMode').value;
+              ocrGal.value = '';
+              ocrGal.click();
+            }
+          },
+          {
+            label: '📷 Tirar foto',
+            onClick: (sheet) => {
+              pendingOcrMode = sheet.querySelector('#audOcrMode').value;
+              ocrCam.value = '';
+              ocrCam.click();
+            }
+          }
+        ]
+      });
+    });
+
+    function resolveAuditHomonyms(queue, idx, resolved, suffix = '') {
+      if (idx >= queue.length) {
+        if (!resolved.size) { showToast('Nenhum colaborador confirmado pelo OCR.'); return; }
+        const regs = Array.from(resolved);
+        draftInput = draftInput.trim() ? `${draftInput.trim()}\n${regs.join('\n')}` : regs.join('\n');
+        regInput.value = draftInput;
+        showToast(`OCR preencheu ${regs.length} matrícula(s)${suffix}. Toque em Conferir ou Retirar pasta.`);
+        return;
+      }
+      const item = queue[idx];
+      const buttonsHtml = item.candidates.map((emp, cIdx) => {
+        const loc = emp.cabinetNumber != null ? `A${emp.cabinetNumber} • G${emp.drawerNumber}` : 'Sem local';
+        return `
+          <button type="button" class="card homonym-opt" data-cidx="${cIdx}" style="width:100%;text-align:left;cursor:pointer">
+            <div class="row-title">${esc(emp.name)}</div>
+            <div class="row-sub">RE ${esc(emp.registration)} • ${esc(emp.currentStatus)} • ${esc(emp.jobTitle || '—')} • ${esc(loc)}</div>
+          </button>
+        `;
+      }).join('');
+
+      openModal({
+        title: `Confirmar colaborador (${idx + 1}/${queue.length})`,
+        message: `O texto lido "${item.extractedName}" corresponde a ${item.candidates.length} possível(is) colaborador(es). Selecione a matrícula correta:`,
+        bodyHtml: buttonsHtml,
+        cancelable: false,
+        onMount: (sheet) => {
+          sheet.querySelectorAll('.homonym-opt').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              performFeedback();
+              resolved.add(item.candidates[Number(btn.dataset.cidx)].registration);
+              const root = document.getElementById('modalRoot');
+              root.classList.add('hidden');
+              root.innerHTML = '';
+              resolveAuditHomonyms(queue, idx + 1, resolved, suffix);
+            });
+          });
+        },
+        actions: [
+          {
+            label: 'Ignorar este item',
+            variant: 'btn-outline',
+            onClick: () => resolveAuditHomonyms(queue, idx + 1, resolved, suffix)
+          }
+        ]
+      });
+    }
+
+    async function handleAuditOcrFile(file) {
+      if (!file) return;
+      ocrCard.classList.remove('hidden');
+      ocrBar.style.width = '8%';
+      ocrText.textContent = 'Pré-processando imagem (contraste/cinza)...';
+      try {
+        const rawText = await recognizeImageOffline(file, (label, p) => {
+          ocrBar.style.width = `${p}%`;
+          ocrText.textContent = `${label} (${p}%)`;
+        });
+        ocrCard.classList.add('hidden');
+        if (!rawText.trim()) { showToast('Nenhum texto legível encontrado na imagem.'); return; }
+        if (pendingOcrMode === 'MIXED') {
+          const mixed = extractMixedFromOcr(rawText, await repo.getEmployees());
+          const resolved = new Set([
+            ...mixed.directRegistrationMatches.map((e) => e.registration),
+            ...mixed.nameUniqueMatches.map((e) => e.registration),
+            ...mixed.unverifiedRegistrations
+          ]);
+          const suffix = mixed.ignoredNoiseCount ? ` (${mixed.ignoredNoiseCount} ruído(s) ignorado(s))` : '';
+          resolveAuditHomonyms(mixed.ambiguousMatches, 0, resolved, suffix);
+        } else if (pendingOcrMode === 'NUMBERS') {
+          const regs = extractRegistrationsFromOcr(rawText);
+          if (!regs.length) { showToast('Nenhuma matrícula numérica identificada.'); return; }
+          draftInput = draftInput.trim() ? `${draftInput.trim()}\n${regs.join('\n')}` : regs.join('\n');
+          regInput.value = draftInput;
+          showToast(`OCR preencheu ${regs.length} matrícula(s). Toque em Conferir ou Retirar pasta.`);
+        } else {
+          const candidates = extractCandidateNamesFromOcr(rawText);
+          if (!candidates.length) { showToast('Nenhum nome válido identificado.'); return; }
+          const matchRes = matchOcrNames(candidates, await repo.getEmployees());
+          const resolved = new Set(matchRes.uniqueMatches.map((e) => e.registration));
+          resolveAuditHomonyms(matchRes.ambiguousMatches, 0, resolved, '');
+        }
+      } catch (e) {
+        ocrCard.classList.add('hidden');
+        showToast(`Erro no OCR offline: ${e.message || 'tente uma foto mais nítida.'}`);
+      }
+    }
+
+    ocrCam.addEventListener('change', () => handleAuditOcrFile(ocrCam.files[0]));
+    ocrGal.addEventListener('change', () => handleAuditOcrFile(ocrGal.files[0]));
+
+    function chooseVerificationResult(rawInput, clearDraft = false) {
+      const parsed = parseRegistrationBatch(rawInput);
+      if (!parsed.valid.length) { showToast('Informe ou cole ao menos uma matrícula válida.'); return; }
+      const count = parsed.valid.length;
       const options = ['CORRETA', 'PASTA AUSENTE', 'LOCAL INCORRETO', 'PASTA RETIRADA', 'NÃO CADASTRADA', 'ETIQUETA INCORRETA', 'NÃO FOI POSSÍVEL VERIFICAR'];
       openModal({
-        title: `Resultado da conferência (${reg})`,
+        title: count === 1 ? `Resultado da conferência (${parsed.valid[0]})` : `Conferir ${count} matrículas em lote`,
         bodyHtml: `
           <div class="field-group">
             <label class="field-label">Resultado</label>
@@ -580,8 +758,10 @@ ${session.verifiedCount} de ${session.expectedCount} verificadas (${pct}%) • $
               try {
                 const res = sheet.querySelector('#vrSel').value;
                 const obs = sheet.querySelector('#vrObs').value;
-                await repo.verifyAuditItem(auditId, reg, res, obs, getCurrentOperator());
-                showToast(`Conferência registrada: ${res.replace(/_/g, ' ')}.`);
+                const batchRes = await repo.verifyBatchInAudit(auditId, rawInput, res, obs, getCurrentOperator());
+                lastBatchSummary = formatBatchSummary(batchRes, 'pastas conferidas', 'pasta conferida');
+                if (clearDraft) draftInput = '';
+                showToast(lastBatchSummary);
                 render();
               } catch (e) {
                 showToast(e.message || 'Erro ao registrar conferência.');

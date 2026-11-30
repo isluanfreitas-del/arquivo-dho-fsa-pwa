@@ -47,6 +47,23 @@ export function normalizeRegistration(value) {
   return { kind: 'valid', value: normalized };
 }
 
+export function parseRegistrationBatch(raw) {
+  const seen = new Set();
+  const valid = [];
+  const duplicates = [];
+  const invalid = [];
+  String(raw || '').split(/[\s,;\t]+/).filter(Boolean).forEach((token) => {
+    const res = normalizeRegistration(token);
+    if (res.kind === 'valid') {
+      if (seen.has(res.value)) duplicates.push(res.value);
+      else { seen.add(res.value); valid.push(res.value); }
+    } else if (res.kind === 'invalid') {
+      invalid.push(token.trim());
+    }
+  });
+  return { valid, duplicates, invalid };
+}
+
 function toBigIntOrNull(value) {
   if (typeof value !== 'string' || !/^[0-9]+$/.test(value)) return null;
   try { return BigInt(value); } catch { return null; }
