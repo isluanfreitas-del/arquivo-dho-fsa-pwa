@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Arquivo DHO FSA</title>
+
+  <!-- PWA & Apple iOS Meta Tags -->
+  <meta name="description" content="Gerenciamento offline de pastas físicas — Arquivo DHO FSA 2.2.0-final" />
+  <meta name="theme-color" content="#0B1B33" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Arquivo DHO" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="format-detection" content="telephone=no" />
+
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="icons/icon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Top Bar -->
+    <header class="top-bar">
+      <button id="menuBtn" class="icon-btn" type="button" aria-label="Abrir menu">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <line x1="3" y1="6" x2="21" y2="6"></line>
+          <line x1="3" y1="12" x2="21" y2="12"></line>
+          <line x1="3" y1="18" x2="21" y2="18"></line>
+        </svg>
+      </button>
+      <img src="icons/icon.svg" alt="Arquivo DHO FSA" class="brand-icon" />
+      <div class="top-bar-titles">
+        <div class="app-title">Arquivo DHO FSA</div>
+        <div id="screenTitle" class="screen-subtitle">Painel</div>
+      </div>
+      <span id="offlineBadge" class="offline-pill" title="100% offline no aparelho">Offline</span>
+    </header>
+
+    <!-- Slide-out Drawer -->
+    <div id="drawerOverlay" class="drawer-overlay hidden"></div>
+    <aside id="sideDrawer" class="side-drawer" aria-label="Menu principal">
+      <div class="drawer-header">
+        <img src="icons/icon.svg" alt="" class="brand-icon" />
+        <div class="drawer-brand">
+          <div class="drawer-title">Arquivo DHO FSA</div>
+          <div class="drawer-sub">v2.2.0-final • iOS PWA</div>
+        </div>
+        <button id="drawerCloseBtn" class="icon-btn light" type="button" aria-label="Fechar menu">✕</button>
+      </div>
+      <nav id="drawerNav" class="drawer-nav"></nav>
+      <div class="drawer-footer">
+        <button id="drawerSettingsBtn" class="drawer-item" type="button" data-route="settings">⚙ Configurações</button>
+        <button id="drawerLockBtn" class="drawer-item hidden" type="button">🔒 Bloquear agora</button>
+      </div>
+    </aside>
+
+    <!-- Main Screen Viewport -->
+    <main id="mainContent" class="main-content" role="main"></main>
+
+    <!-- Bottom Tab Navigation (iPhone optimized) -->
+    <nav id="bottomNav" class="bottom-nav" aria-label="Navegação rápida">
+      <button class="tab-btn active" type="button" data-route="dashboard">
+        <span class="tab-icon">▣</span>
+        <span class="tab-label">Painel</span>
+      </button>
+      <button class="tab-btn" type="button" data-route="search">
+        <span class="tab-icon">⌕</span>
+        <span class="tab-label">Consulta</span>
+      </button>
+      <button class="tab-btn" type="button" data-route="multiSearch">
+        <span class="tab-icon">⊞</span>
+        <span class="tab-label">Múltipla</span>
+      </button>
+      <button class="tab-btn" type="button" data-route="attention">
+        <span class="tab-icon">★</span>
+        <span class="tab-label">Atenção</span>
+      </button>
+      <button class="tab-btn" type="button" id="tabMoreBtn">
+        <span class="tab-icon">☰</span>
+        <span class="tab-label">Mais</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Modal Host -->
+  <div id="modalRoot" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+
+  <!-- Toast Host -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- Local Offline Libraries (zero CDN) -->
+  <script src="vendor/fflate.min.js"></script>
+  <script src="vendor/tesseract/tesseract.min.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
