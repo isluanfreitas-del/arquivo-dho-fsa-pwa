@@ -84,3 +84,11 @@ export function validateDrawerRange(start, end, existingDrawers, ignoreId = null
   if (conflict) return `A faixa sobrepõe o armário ${conflict.cabinetNumber}, gaveta ${conflict.drawerNumber}.`;
   return null;
 }
+
+export function formatCompactRange(range) {
+  const raw = String(range || '').trim();
+  if (!raw || raw.toLowerCase() === 'fora dos intervalos') return 'Sem faixa';
+  return raw
+    .replace(/\s+at[ée]\s+/gi, '-')
+    .replace(/\s+em\s+diante/gi, '+');
+}
